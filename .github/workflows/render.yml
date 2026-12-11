@@ -122,6 +122,8 @@ jobs:
           echo "frames720: $count / $TOTAL"
           test "$count" -eq "$TOTAL"
           test -f frames720/f0000.jpg
+      - name: Install ffmpeg (not preinstalled on ubuntu-latest runners)
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Upscale 720p -> 1080p (lanczos)
         run: |
           mkdir -p frames out
