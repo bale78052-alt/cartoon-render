@@ -1,0 +1,159 @@
+name: Render cartoon short
+
+# Render a cartoon-short project on GitHub Actions (free CPU runners).
+# The project ships as a base64 zip in bundle/part*.b64 (the Muse GitHub
+# connector can only write UTF-8 text files, one by one, via the Contents
+# API). Frames are split into parallel matrix jobs (one chunk each), then a
+# final job upscales 720p -> 1080p, regenerates audio stems, mixes, encodes
+# with the user's preset (-preset ultrafast -crf 23 via finish.sh) and
+# publishes the MP4 as a public release asset for direct download.
+#
+# Trigger: push to main touching bundle/, render.json or this workflow,
+# or manual workflow_dispatch. Settings come from render.json:
+#   {"title": "The Beer Flood That Drowned London", "total_frames": 1749, "chunks": 10}
+#
+# Public repo  = unlimited Actions minutes, 4 vCPU / 16 GB runners.
+# Private repo = 2,000 free minutes/month, 2 vCPU / 7 GB runners.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "render.json"
+      - ".github/workflows/render.yml"
+  workflow_dispatch:
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.split.outputs.matrix }}
+      total_frames: ${{ steps.split.outputs.total_frames }}
+      chunks: ${{ steps.split.outputs.chunks }}
+      title: ${{ steps.split.outputs.title }}
+      bundle_url: ${{ steps.split.outputs.bundle_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: split
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cfg = json.load(open("render.json"))
+          total = int(cfg["total_frames"])
+          chunks = max(1, int(cfg.get("chunks", 10)))
+          title = cfg.get("title", "cartoon-short")
+          bundle_url = cfg["bundle_url"]
+          size = (total + chunks - 1) // chunks
+          matrix = []
+          start = 0
+          i = 0
+          while start < total:
+              end = min(total - 1, start + size - 1)
+              matrix.append({"chunk": i, "start": start, "end": end})
+              start = end + 1
+              i += 1
+          print("title:", title, "total:", total, "chunks:", matrix)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": matrix}) + "\n")
+              f.write(f"total_frames={total}\n")
+              f.write(f"chunks={chunks}\n")
+              f.write(f"title={title}\n")
+              f.write(f"bundle_url={bundle_url}\n")
+          PY
+
+  render:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download + unpack project bundle
+        run: |
+          curl -fsSL "${{ needs.prepare.outputs.bundle_url }}" -o bundle.zip
+          unzip -q -o bundle.zip
+          ls
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - name: Install dependencies
+        run: npm ci || npm install
+      - name: Install Chromium for Playwright
+        run: npx playwright install --with-deps chromium
+      - name: Render chunk ${{ matrix.chunk }} (frames ${{ matrix.start }}-${{ matrix.end }})
+        env:
+          VW: "720"
+          VH: "1280"
+          RESUME: "1"
+        run: node render.mjs frames720 "${{ matrix.start }}-${{ matrix.end }}"
+      - name: Count frames in chunk
+        run: ls frames720 | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-chunk-${{ matrix.chunk }}
+          path: frames720/*.jpg
+          retention-days: 1
+          if-no-files-found: error
+
+  finish:
+    needs: [prepare, render]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download + unpack project bundle
+        run: |
+          curl -fsSL "${{ needs.prepare.outputs.bundle_url }}" -o bundle.zip
+          unzip -q -o bundle.zip
+      - name: Download all frame chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: frames-chunk-*
+          merge-multiple: true
+          path: frames720
+      - name: Verify frame count
+        env:
+          TOTAL: ${{ needs.prepare.outputs.total_frames }}
+        run: |
+          count=$(ls frames720 | wc -l)
+          echo "frames720: $count / $TOTAL"
+          test "$count" -eq "$TOTAL"
+          test -f frames720/f0000.jpg
+      - name: Upscale 720p -> 1080p (lanczos)
+        run: |
+          mkdir -p frames out
+          ffmpeg -v error -y -framerate 30 -start_number 0 -i frames720/f%04d.jpg \
+            -vf scale=1080:1920:flags=lanczos -start_number 0 frames/f%04d.jpg
+          count=$(ls frames | wc -l)
+          echo "frames 1080p: $count"
+          test -f frames/f0000.jpg
+      - name: Audio mix (stems regenerated here from voice.wav)
+        run: |
+          pip install --quiet numpy
+          python3 audio.py
+          python3 mix.py voice.wav music.wav sfx.wav
+          ls -lh mix_raw.wav
+      - name: Encode + QA (finish.sh, ultrafast / CRF 23)
+        run: bash finish.sh "${{ needs.prepare.outputs.title }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mp4
+          path: |
+            out/*.mp4
+            out/qa_sheet.jpg
+          retention-days: 7
+          if-no-files-found: error
+      - name: Publish MP4 as a public release asset (direct download, no login)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: ${{ needs.prepare.outputs.title }}
+        run: |
+          slug=$(echo "$TITLE" | tr ' ' '-' | tr -cd 'A-Za-z0-9-')
+          tag="render-${slug}-${{ github.run_id }}"
+          gh release create "$tag" out/*.mp4 out/qa_sheet.jpg \
+            --title "Render: $TITLE" \
+            --notes "Cartoon short rendered on GitHub Actions. Frames: ${{ needs.prepare.outputs.total_frames }}, chunks: ${{ needs.prepare.outputs.chunks }}."
+          echo "Release: $tag"
